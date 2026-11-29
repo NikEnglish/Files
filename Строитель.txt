@@ -3,7 +3,9 @@
 Позволяет чертить любые 2 из 3 ортогональных проекций (ЕСКД), автоматически
 достраивает 3-ю проекцию (без возможности редактирования в авто-режиме),
 поддерживает режим ручной проверки 3-й проекции, интерактивный ластик,
-редактируемые авторазмеры и вращаемую 3D-модель.
+привязку и связывание объектов через замочки, параметрические внутренние линии
+с отступом и блокировкой/адаптацией размера, масштабирование холста,
+передвижную миллиметровую линейку и вращаемую 3D-модель.
 
 Используются только встроенные библиотеки Python.
 """
@@ -14,10 +16,11 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 
-WORLD_SIZE = 160    # Размер рабочего поля проекции в мм (0..160)
-GRID_STEP = 10      # Шаг основной сетки, мм
-SNAP_STEP = 5       # Шаг привязки к сетке, мм
-ERASER_RADIUS = 6.0 # Радиус действия ластика, мм
+WORLD_SIZE = 160      # Размер рабочего поля проекции в мм (0..160)
+GRID_STEP = 10        # Шаг основной сетки, мм
+SNAP_STEP = 5         # Шаг привязки к сетке, мм
+ERASER_RADIUS = 6.0   # Радиус действия ластика, мм
+OBJ_SNAP_TOL = 4.0    # Радиус привязки к объектам и обнаружения касаний, мм
 
 VIEW_INFO = {
     "front": {
@@ -1206,7 +1209,576 @@ class Viewer3DCanvas(tk.Canvas):
 
 
 # =====================================================================
-# ВСПОМОГАТЕЛЬНАЯ ОТРИСОВКА РАЗМЕРОВ И ПРОЕКЦИЙ
+# ДВИЖОК ПРИВЯЗОК И СВЯЗЕЙ МЕЖДУ ОБЪЕКТАМИ (ЗАМОЧКИ, ОТСТУПЫ, АДАПТАЦИЯ)
+# =====================================================================
+
+class ConstraintSolver:
+    """Управляет связями точка-точка и точка-ребро (в т.ч. внутренними линиями)."""
+
+    @staticmethod
+    def _dist(p1, p2):
+        return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+
+    @staticmethod
+    def get_shape_anchors(sh):
+        """Возвращает список (anchor_key, (u, v)) ключевых точек фигуры."""
+        t = sh["type"]
+        if t == "line":
+            return [("p1", (sh["x1"], sh["y1"])), ("p2", (sh["x2"], sh["y2"]))]
+        if t in ("rect", "square"):
+            x1, y1, x2, y2 = sh["x1"], sh["y1"], sh["x2"], sh["y2"]
+            return [
+                ("tl", (x1, y1)),
+                ("tr", (x2, y1)),
+                ("br", (x2, y2)),
+                ("bl", (x1, y2)),
+                ("center", ((x1 + x2) / 2.0, (y1 + y2) / 2.0)),
+            ]
+        if t == "circle":
+            return [("center", (sh["cx"], sh["cy"]))]
+        return []
+
+    @classmethod
+    def get_anchor_pos(cls, sh, key):
+        for k, pt in cls.get_shape_anchors(sh):
+            if k == key:
+                return pt
+        return None
+
+    @staticmethod
+    def set_line_endpoint(sh, key, u, v):
+        u = max(0.0, min(float(WORLD_SIZE), u))
+        v = max(0.0, min(float(WORLD_SIZE), v))
+        if key == "p1":
+            sh["x1"], sh["y1"] = u, v
+        elif key == "p2":
+            sh["x2"], sh["y2"] = u, v
+
+    @staticmethod
+    def translate_shape(sh, du, dv):
+        t = sh["type"]
+        if t in ("rect", "square", "line"):
+            sh["x1"] = max(0.0, min(float(WORLD_SIZE), sh["x1"] + du))
+            sh["x2"] = max(0.0, min(float(WORLD_SIZE), sh["x2"] + du))
+            sh["y1"] = max(0.0, min(float(WORLD_SIZE), sh["y1"] + dv))
+            sh["y2"] = max(0.0, min(float(WORLD_SIZE), sh["y2"] + dv))
+        elif t == "circle":
+            sh["cx"] = max(0.0, min(float(WORLD_SIZE), sh["cx"] + du))
+            sh["cy"] = max(0.0, min(float(WORLD_SIZE), sh["cy"] + dv))
+
+    @staticmethod
+    def get_shape_edges(sh):
+        """Возвращает список (edge_idx, (a, b)) рёбер фигуры."""
+        t = sh["type"]
+        if t == "line":
+            return [(0, ((sh["x1"], sh["y1"]), (sh["x2"], sh["y2"])))]
+        if t in ("rect", "square"):
+            x1, y1, x2, y2 = sh["x1"], sh["y1"], sh["x2"], sh["y2"]
+            return [
+                (0, ((x1, y1), (x2, y1))),
+                (1, ((x2, y1), (x2, y2))),
+                (2, ((x2, y2), (x1, y2))),
+                (3, ((x1, y2), (x1, y1))),
+            ]
+        return []
+
+    @classmethod
+    def get_edge_pts(cls, sh, edge_idx):
+        for idx, pts in cls.get_shape_edges(sh):
+            if idx == edge_idx:
+                return pts
+        return None
+
+    @staticmethod
+    def point_from_edge_offset(a, b, ref_end, offset):
+        """Вычисляет точку на отрезке a-b на расстоянии offset мм от угла ref_end (0 или 1)."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-7:
+            return a
+        off = max(0.0, min(length, offset))
+        ux, uy = dx / length, dy / length
+        if ref_end == 0:
+            return (a[0] + ux * off, a[1] + uy * off)
+        return (b[0] - ux * off, b[1] - uy * off)
+
+    @staticmethod
+    def edge_offset_of_point(p, a, b, ref_end):
+        """Расстояние от выбранного конца ребра (0=a, 1=b) до проекции точки p на ребро."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-7:
+            return 0.0
+        t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (length * length)
+        t = max(0.0, min(1.0, t))
+        return (t * length) if ref_end == 0 else ((1.0 - t) * length)
+
+    @staticmethod
+    def line_intersect_segment(p0, dir_vec, a, b):
+        """Пересечение прямой (p0 + s*dir_vec) с отрезком a-b. Возвращает точку или None."""
+        dx, dy = dir_vec
+        ex, ey = b[0] - a[0], b[1] - a[1]
+        denom = dx * ey - dy * ex
+        if abs(denom) < 1e-7:
+            return None
+        fx, fy = a[0] - p0[0], a[1] - p0[1]
+        r = (fx * dy - fy * dx) / denom
+        if -0.15 <= r <= 1.15:
+            r_clamped = max(0.0, min(1.0, r))
+            return (a[0] + r_clamped * ex, a[1] + r_clamped * ey)
+        return None
+
+    @staticmethod
+    def circle_intersect_segment(center, radius, a, b, prefer_pt):
+        """Пересечение окружности (center, radius) с отрезком a-b, ближайшее к prefer_pt."""
+        ex, ey = b[0] - a[0], b[1] - a[1]
+        fx, fy = a[0] - center[0], a[1] - center[1]
+        A = ex * ex + ey * ey
+        if A < 1e-9:
+            return None
+        B = 2.0 * (fx * ex + fy * ey)
+        C = fx * fx + fy * fy - radius * radius
+        disc = B * B - 4.0 * A * C
+        if disc < -1e-6:
+            return None
+        sqrt_d = math.sqrt(max(0.0, disc))
+        cands = []
+        for r in ((-B - sqrt_d) / (2.0 * A), (-B + sqrt_d) / (2.0 * A)):
+            if -0.05 <= r <= 1.05:
+                rc = max(0.0, min(1.0, r))
+                cands.append((a[0] + rc * ex, a[1] + rc * ey))
+        if not cands:
+            return None
+        return min(cands, key=lambda p: math.hypot(p[0] - prefer_pt[0], p[1] - prefer_pt[1]))
+
+    @staticmethod
+    def _is_axis_aligned(a, b):
+        return abs(a[0] - b[0]) < 0.8 or abs(a[1] - b[1]) < 0.8
+
+    @staticmethod
+    def get_line_unit_dir(sh, from_key="p1"):
+        """Единичный вектор направления линии (с сохранением исходной ориентации)."""
+        stored = sh.get("bound_dir")
+        if stored is not None:
+            ux, uy = stored
+            return (ux, uy) if from_key == "p1" else (-ux, -uy)
+        dx = sh["x2"] - sh["x1"]
+        dy = sh["y2"] - sh["y1"]
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            return (0.0, 1.0)
+        ux, uy = dx / length, dy / length
+        # Мягкое выравнивание, если линия почти вертикальна или горизонтальна
+        if abs(ux) < 0.03:
+            ux, uy = 0.0, 1.0 if uy >= 0 else -1.0
+        elif abs(uy) < 0.03:
+            ux, uy = 1.0 if ux >= 0 else -1.0, 0.0
+        return (ux, uy) if from_key == "p1" else (-ux, -uy)
+
+    @staticmethod
+    def prune_links(shapes, links):
+        """Удаляет связи, ссылающиеся на удалённые фигуры."""
+        valid_ids = {s["id"] for s in shapes}
+        cleaned = []
+        for lk in links:
+            if lk["kind"] == "point_point":
+                if lk["a"][0] in valid_ids and lk["b"][0] in valid_ids:
+                    cleaned.append(lk)
+            elif lk["kind"] == "point_edge":
+                if lk["line_id"] in valid_ids and lk["host_id"] in valid_ids:
+                    cleaned.append(lk)
+        links[:] = cleaned
+
+    @classmethod
+    def get_line_edge_links(cls, line_id, links):
+        """Возвращает словарь {'p1': link, 'p2': link} для привязок линии к рёбрам."""
+        out = {}
+        for lk in links:
+            if lk["kind"] == "point_edge" and lk["line_id"] == line_id:
+                out[lk["key"]] = lk
+        return out
+
+    @classmethod
+    def pick_primary_edge_link(cls, line_id, shapes_by_id, links):
+        """Выбирает основную привязку линии к ребру (для отступа и скольжения)."""
+        elinks = cls.get_line_edge_links(line_id, links)
+        if not elinks:
+            return None, None
+        if len(elinks) == 1:
+            key = next(iter(elinks))
+            return elinks[key], None
+        lk1 = elinks["p1"]
+        lk2 = elinks["p2"]
+        e1 = cls.get_edge_pts(shapes_by_id[lk1["host_id"]], lk1["edge_idx"])
+        e2 = cls.get_edge_pts(shapes_by_id[lk2["host_id"]], lk2["edge_idx"])
+        # Если одно ребро горизонтальное/вертикальное, а второе наклонное — основное прямое!
+        if e1 and e2:
+            a1 = cls._is_axis_aligned(*e1)
+            a2 = cls._is_axis_aligned(*e2)
+            if a2 and not a1:
+                return lk2, lk1
+        return lk1, lk2
+
+    @classmethod
+    def find_contact_candidates(cls, shapes, links, tol=OBJ_SNAP_TOL):
+        """
+        Находит все точки соприкосновения / наложения между фигурами
+        (точка-точка и конец линии на ребре) и отмечает, связаны ли они замочком.
+        """
+        candidates = []
+        by_id = {s["id"]: s for s in shapes}
+
+        def find_pp_link(id1, k1, id2, k2):
+            for idx, lk in enumerate(links):
+                if lk["kind"] == "point_point":
+                    pair = (lk["a"], lk["b"])
+                    if pair == ((id1, k1), (id2, k2)) or pair == ((id2, k2), (id1, k1)):
+                        return idx
+            return None
+
+        def find_pe_link(lid, lkey, hid, eidx):
+            for idx, lk in enumerate(links):
+                if (lk["kind"] == "point_edge"
+                        and lk["line_id"] == lid
+                        and lk["key"] == lkey
+                        and lk["host_id"] == hid
+                        and lk["edge_idx"] == eidx):
+                    return idx
+            return None
+
+        # 1. Кандидаты «Точка к точке»
+        n = len(shapes)
+        for i in range(n):
+            si = shapes[i]
+            ai_list = cls.get_shape_anchors(si)
+            for j in range(i + 1, n):
+                sj = shapes[j]
+                aj_list = cls.get_shape_anchors(sj)
+                for ki, pi in ai_list:
+                    for kj, pj in aj_list:
+                        d = cls._dist(pi, pj)
+                        lidx = find_pp_link(si["id"], ki, sj["id"], kj)
+                        if d <= tol or lidx is not None:
+                            mid = ((pi[0] + pj[0]) / 2.0, (pi[1] + pj[1]) / 2.0)
+                            candidates.append({
+                                "kind": "point_point",
+                                "pt": mid,
+                                "a": (si["id"], ki),
+                                "b": (sj["id"], kj),
+                                "linked": lidx is not None,
+                                "link_idx": lidx,
+                            })
+
+        # 2. Кандидаты «Конец линии на ребре другой фигуры»
+        for sl in shapes:
+            if sl["type"] != "line":
+                continue
+            for lkey, lpt in cls.get_shape_anchors(sl):
+                # Если этот конец уже имеет точное совпадение точка-точка, всё равно проверяем рёбра
+                for sh in shapes:
+                    if sh["id"] == sl["id"]:
+                        continue
+                    for eidx, (ea, eb) in cls.get_shape_edges(sh):
+                        d, t_param, proj = ProjectionEngine._project_point_on_seg(lpt, ea, eb)
+                        lidx = find_pe_link(sl["id"], lkey, sh["id"], eidx)
+                        # Точка лежит на внутренней части ребра (или уже связана с ним)
+                        if lidx is not None or (d <= tol and 0.02 <= t_param <= 0.98):
+                            candidates.append({
+                                "kind": "point_edge",
+                                "pt": proj if lidx is None else lpt,
+                                "line_id": sl["id"],
+                                "key": lkey,
+                                "host_id": sh["id"],
+                                "edge_idx": eidx,
+                                "linked": lidx is not None,
+                                "link_idx": lidx,
+                            })
+
+        # Не дублируем точные точки, если точка-ребро совпадает с уже существующей точкой-точкой
+        return candidates
+
+    @classmethod
+    def create_point_edge_link(cls, line_sh, lkey, host_sh, edge_idx):
+        """Создаёт привязку конца линии к ребру с автоматическим выбором ближайшего угла."""
+        ea, eb = cls.get_edge_pts(host_sh, edge_idx)
+        pt = cls.get_anchor_pos(line_sh, lkey)
+        _d, _t, proj = ProjectionEngine._project_point_on_seg(pt, ea, eb)
+        cls.set_line_endpoint(line_sh, lkey, proj[0], proj[1])
+
+        da = cls._dist(proj, ea)
+        db = cls._dist(proj, eb)
+        ref_end = 0 if da <= db else 1
+        offset = round(min(da, db), 2)
+
+        # Фиксируем направление линии (чтобы при скольжении сохраняла вертикаль/горизонталь/угол)
+        dx = line_sh["x2"] - line_sh["x1"]
+        dy = line_sh["y2"] - line_sh["y1"]
+        ln = math.hypot(dx, dy)
+        if ln > 1e-6:
+            ux, uy = dx / ln, dy / ln
+            if abs(ux) < 0.03:
+                ux, uy = 0.0, 1.0 if uy >= 0 else -1.0
+            elif abs(uy) < 0.03:
+                ux, uy = 1.0 if ux >= 0 else -1.0, 0.0
+            line_sh["bound_dir"] = (ux, uy)
+        line_sh.setdefault("length_locked", False)
+        line_sh["locked_length"] = round(ln, 2)
+
+        return {
+            "kind": "point_edge",
+            "line_id": line_sh["id"],
+            "key": lkey,
+            "host_id": host_sh["id"],
+            "edge_idx": edge_idx,
+            "ref_end": ref_end,
+            "offset": offset,
+        }
+
+    @classmethod
+    def solve_point_edge_lines(cls, shapes, links, skip_line_id=None):
+        """Пересчитывает положение и длину всех линий, привязанных к рёбрам."""
+        by_id = {s["id"]: s for s in shapes}
+        bound_line_ids = {lk["line_id"] for lk in links if lk["kind"] == "point_edge"}
+
+        for lid in bound_line_ids:
+            if lid == skip_line_id or lid not in by_id:
+                continue
+            line_sh = by_id[lid]
+            prim, sec = cls.pick_primary_edge_link(lid, by_id, links)
+            if prim is None:
+                continue
+            e1 = cls.get_edge_pts(by_id[prim["host_id"]], prim["edge_idx"])
+            if not e1:
+                continue
+
+            old_p = cls.get_anchor_pos(line_sh, prim["key"])
+            new_p = cls.point_from_edge_offset(e1[0], e1[1], prim["ref_end"], prim["offset"])
+            other_key = "p2" if prim["key"] == "p1" else "p1"
+
+            if sec is None:
+                # Привязана только одна точка: сдвигаем всю линию за точкой
+                du = new_p[0] - old_p[0]
+                dv = new_p[1] - old_p[1]
+                other_p = cls.get_anchor_pos(line_sh, other_key)
+                cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                cls.set_line_endpoint(line_sh, other_key, other_p[0] + du, other_p[1] + dv)
+            else:
+                # Привязаны ОБЕ точки (например, от основания до наклонной стенки!)
+                e2 = cls.get_edge_pts(by_id[sec["host_id"]], sec["edge_idx"])
+                if not e2:
+                    continue
+                if line_sh.get("length_locked", False):
+                    L = line_sh.get("locked_length")
+                    if not L or L < 1.0:
+                        L = cls._dist((line_sh["x1"], line_sh["y1"]), (line_sh["x2"], line_sh["y2"]))
+                    cur_other = cls.get_anchor_pos(line_sh, other_key)
+                    inter = cls.circle_intersect_segment(new_p, L, e2[0], e2[1], cur_other)
+                    if inter is not None:
+                        cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                        cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+                        sec["offset"] = round(
+                            cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2
+                        )
+                else:
+                    # Размер свободный (адаптивный): пересекаем направление линии со 2-м ребром
+                    dvec = cls.get_line_unit_dir(line_sh, from_key=prim["key"])
+                    inter = cls.line_intersect_segment(new_p, dvec, e2[0], e2[1])
+                    if inter is not None:
+                        cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                        cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+                        sec["offset"] = round(
+                            cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2
+                        )
+
+    @classmethod
+    def solve_locked_length_between_edges(cls, line_sh, shapes, links):
+        """
+        Если у линии с двумя привязанными концами задана фиксированная длина L,
+        находит точное положение на основном ребре, где отрезок нужного направления имеет длину L.
+        """
+        by_id = {s["id"]: s for s in shapes}
+        prim, sec = cls.pick_primary_edge_link(line_sh["id"], by_id, links)
+        if not prim or not sec:
+            return False
+        e1 = cls.get_edge_pts(by_id[prim["host_id"]], prim["edge_idx"])
+        e2 = cls.get_edge_pts(by_id[sec["host_id"]], sec["edge_idx"])
+        if not e1 or not e2:
+            return False
+
+        L = line_sh.get("locked_length", 10.0)
+        dvec = cls.get_line_unit_dir(line_sh, from_key=prim["key"])
+        other_key = "p2" if prim["key"] == "p1" else "p1"
+
+        # Линейная зависимость расстояния dist(t) вдоль ребра e1 -> решаем за 1 шаг
+        def signed_dist_at(t_val):
+            p = (e1[0][0] + (e1[1][0] - e1[0][0]) * t_val,
+                 e1[0][1] + (e1[1][1] - e1[0][1]) * t_val)
+            ex, ey = e2[1][0] - e2[0][0], e2[1][1] - e2[0][1]
+            denom = dvec[0] * ey - dvec[1] * ex
+            if abs(denom) < 1e-7:
+                return None, None
+            fx, fy = e2[0][0] - p[0], e2[0][1] - p[1]
+            s = (fx * ey - fy * ex) / denom
+            r = (fx * dvec[1] - fy * dvec[0]) / denom
+            return s, r
+
+        s0, _r0 = signed_dist_at(0.0)
+        s1, _r1 = signed_dist_at(1.0)
+        if s0 is not None and s1 is not None and abs(s1 - s0) > 1e-5:
+            # Определяем знак s (в какую сторону смотрит dvec)
+            cur_p = cls.get_anchor_pos(line_sh, prim["key"])
+            cur_o = cls.get_anchor_pos(line_sh, other_key)
+            sign = 1.0 if ((cur_o[0] - cur_p[0]) * dvec[0] + (cur_o[1] - cur_p[1]) * dvec[1]) >= 0 else -1.0
+            target_s = sign * L
+            t_sol = (target_s - s0) / (s1 - s0)
+            t_sol = max(0.0, min(1.0, t_sol))
+            new_p = (e1[0][0] + (e1[1][0] - e1[0][0]) * t_sol,
+                     e1[0][1] + (e1[1][1] - e1[0][1]) * t_sol)
+            inter = cls.line_intersect_segment(new_p, dvec, e2[0], e2[1])
+            if inter is not None:
+                cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+                prim["offset"] = round(cls.edge_offset_of_point(new_p, e1[0], e1[1], prim["ref_end"]), 2)
+                sec["offset"] = round(cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2)
+                return True
+
+        # Резерв: пересечение окружности радиуса L со вторым ребром
+        cur_p = cls.get_anchor_pos(line_sh, prim["key"])
+        cur_o = cls.get_anchor_pos(line_sh, other_key)
+        inter = cls.circle_intersect_segment(cur_p, L, e2[0], e2[1], cur_o)
+        if inter is not None:
+            cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+            sec["offset"] = round(cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2)
+            return True
+        return False
+
+    @classmethod
+    def solve_after_shape_change(cls, shapes, links, root_id):
+        """
+        Распространяет изменение (перемещение или смену размера) фигуры root_id
+        на все связанные объекты (point_point) и затем обновляет привязанные к рёбрам линии.
+        """
+        by_id = {s["id"]: s for s in shapes}
+        if root_id not in by_id:
+            return
+
+        # BFS по связям точка-точка
+        fixed_anchors = {(root_id, k) for k, _ in cls.get_shape_anchors(by_id[root_id])}
+        visited_rigid = {root_id}
+        queue = [(root_id, k) for k, _ in cls.get_shape_anchors(by_id[root_id])]
+
+        while queue:
+            cur_id, cur_key = queue.pop(0)
+            cur_pos = cls.get_anchor_pos(by_id[cur_id], cur_key)
+            if cur_pos is None:
+                continue
+
+            for lk in links:
+                if lk["kind"] != "point_point":
+                    continue
+                if lk["a"] == (cur_id, cur_key):
+                    nb_id, nb_key = lk["b"]
+                elif lk["b"] == (cur_id, cur_key):
+                    nb_id, nb_key = lk["a"]
+                else:
+                    continue
+
+                if nb_id not in by_id or (nb_id, nb_key) in fixed_anchors:
+                    continue
+
+                nb_sh = by_id[nb_id]
+                nb_pos = cls.get_anchor_pos(nb_sh, nb_key)
+                if nb_pos is None:
+                    continue
+
+                if nb_sh["type"] == "line" and not nb_sh.get("length_locked", False):
+                    # У свободной линии тянется именно связанная точка
+                    cls.set_line_endpoint(nb_sh, nb_key, cur_pos[0], cur_pos[1])
+                    fixed_anchors.add((nb_id, nb_key))
+                    queue.append((nb_id, nb_key))
+                else:
+                    # Жёсткие фигуры (прямоугольник, квадрат, круг, заблокированная линия) двигаются целиком
+                    if nb_id in visited_rigid:
+                        continue
+                    du = cur_pos[0] - nb_pos[0]
+                    dv = cur_pos[1] - nb_pos[1]
+                    cls.translate_shape(nb_sh, du, dv)
+                    visited_rigid.add(nb_id)
+                    for k2, _ in cls.get_shape_anchors(nb_sh):
+                        fixed_anchors.add((nb_id, k2))
+                        queue.append((nb_id, k2))
+
+        # Затем пересчитываем все линии, привязанные к рёбрам
+        cls.solve_point_edge_lines(shapes, links)
+
+    @classmethod
+    def drag_bound_line(cls, line_sh, orig_line, du, dv, shapes, links, snap_1mm=True):
+        """Плавное перетаскивание линии, привязанной 1 или 2 концами к рёбрам других фигур."""
+        by_id = {s["id"]: s for s in shapes}
+        prim, sec = cls.pick_primary_edge_link(line_sh["id"], by_id, links)
+        if prim is None:
+            return False
+
+        e1 = cls.get_edge_pts(by_id[prim["host_id"]], prim["edge_idx"])
+        if not e1:
+            return False
+
+        orig_p = cls.get_anchor_pos(orig_line, prim["key"])
+        raw_p = (orig_p[0] + du, orig_p[1] + dv)
+        off = cls.edge_offset_of_point(raw_p, e1[0], e1[1], prim["ref_end"])
+        if snap_1mm:
+            off = round(off)
+        edge_len = cls._dist(e1[0], e1[1])
+        off = max(0.0, min(edge_len, off))
+        new_p = cls.point_from_edge_offset(e1[0], e1[1], prim["ref_end"], off)
+
+        other_key = "p2" if prim["key"] == "p1" else "p1"
+
+        if sec is None:
+            # Только один конец привязан к ребру
+            orig_other = cls.get_anchor_pos(orig_line, other_key)
+            dx = new_p[0] - orig_p[0]
+            dy = new_p[1] - orig_p[1]
+            cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+            cls.set_line_endpoint(line_sh, other_key, orig_other[0] + dx, orig_other[1] + dy)
+            prim["offset"] = round(off, 2)
+            return True
+
+        e2 = cls.get_edge_pts(by_id[sec["host_id"]], sec["edge_idx"])
+        if not e2:
+            return False
+
+        if line_sh.get("length_locked", False):
+            # Размер зафиксирован: скользим по e1, сохраняя точную длину L до e2
+            L = line_sh.get("locked_length")
+            if not L or L < 1.0:
+                L = cls._dist((orig_line["x1"], orig_line["y1"]), (orig_line["x2"], orig_line["y2"]))
+            cur_other = cls.get_anchor_pos(line_sh, other_key)
+            inter = cls.circle_intersect_segment(new_p, L, e2[0], e2[1], cur_other)
+            if inter is not None:
+                cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+                prim["offset"] = round(off, 2)
+                sec["offset"] = round(cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2)
+                dx = line_sh["x2"] - line_sh["x1"]
+                dy = line_sh["y2"] - line_sh["y1"]
+                ln = math.hypot(dx, dy)
+                if ln > 1e-6:
+                    line_sh["bound_dir"] = (dx / ln, dy / ln)
+        else:
+            # Размер адаптируется автоматически (как вертикальная линия с отступом 10 на чертеже!)
+            dvec = cls.get_line_unit_dir(orig_line, from_key=prim["key"])
+            inter = cls.line_intersect_segment(new_p, dvec, e2[0], e2[1])
+            if inter is not None:
+                cls.set_line_endpoint(line_sh, prim["key"], new_p[0], new_p[1])
+                cls.set_line_endpoint(line_sh, other_key, inter[0], inter[1])
+                prim["offset"] = round(off, 2)
+                sec["offset"] = round(cls.edge_offset_of_point(inter, e2[0], e2[1], sec["ref_end"]), 2)
+        return True
+
+
+# =====================================================================
+# ВСПОМОГАТЕЛЬНАЯ ОТРИСОВКА РАЗМЕРОВ, СВЯЗЕЙ И ПРОЕКЦИЙ
 # =====================================================================
 
 def world_to_screen(u, v, view_key, ox, oy, scale):
@@ -1228,8 +1800,9 @@ def screen_to_world(sx, sy, view_key, ox, oy, scale):
 
 
 def draw_dim_segment(canvas, p1_scr, p2_scr, offset_px, label,
-                     hitboxes=None, meta=None, clickable=False, compact=False):
-    """Рисует размерную линию с выносными линиями, стрелками и плашкой значения."""
+                     hitboxes=None, meta=None, clickable=False, compact=False,
+                     color_scheme="blue", lock_toggle_meta=None, is_locked=False):
+    """Рисует размерную линию с выносными линиями, стрелками и редактируемой плашкой."""
     x1, y1 = p1_scr
     x2, y2 = p2_scr
     dx, dy = x2 - x1, y2 - y1
@@ -1244,9 +1817,21 @@ def draw_dim_segment(canvas, p1_scr, p2_scr, offset_px, label,
     bx, by = x2 + nx * offset_px, y2 + ny * offset_px
     ext = 5 if offset_px >= 0 else -5
 
-    dim_col = "#2563EB"
-    canvas.create_line(x1, y1, ax + nx * ext, ay + ny * ext, fill="#93C5FD", width=1)
-    canvas.create_line(x2, y2, bx + nx * ext, by + ny * ext, fill="#93C5FD", width=1)
+    if color_scheme == "purple":
+        dim_col = "#7C3AED"
+        ext_col = "#C4B5FD"
+        bg = "#F5F3FF" if clickable else "#FFFFFF"
+        bd = "#A78BFA" if clickable else "#DDD6FE"
+        txt_col = "#6D28D9"
+    else:
+        dim_col = "#2563EB"
+        ext_col = "#93C5FD"
+        bg = "#EFF6FF" if clickable else "#FFFFFF"
+        bd = "#60A5FA" if clickable else "#BFDBFE"
+        txt_col = "#1D4ED8"
+
+    canvas.create_line(x1, y1, ax + nx * ext, ay + ny * ext, fill=ext_col, width=1)
+    canvas.create_line(x2, y2, bx + nx * ext, by + ny * ext, fill=ext_col, width=1)
     canvas.create_line(
         ax, ay, bx, by, fill=dim_col, width=1.2,
         arrow=tk.BOTH, arrowshape=(7, 9, 2.5),
@@ -1259,16 +1844,26 @@ def draw_dim_segment(canvas, p1_scr, p2_scr, offset_px, label,
     text_w = max(18, len(label) * (font_sz * 0.68)) + pad_x * 2
     text_h = font_sz + pad_y * 2 + 4
 
-    bg = "#EFF6FF" if clickable else "#FFFFFF"
-    bd = "#60A5FA" if clickable else "#BFDBFE"
     x_l, y_t = mx - text_w / 2, my - text_h / 2
     x_r, y_b = mx + text_w / 2, my + text_h / 2
 
     canvas.create_rectangle(x_l, y_t, x_r, y_b, fill=bg, outline=bd, width=1)
-    canvas.create_text(mx, my, text=label, fill="#1D4ED8", font=("Segoe UI", font_sz, "bold"))
+    canvas.create_text(mx, my, text=label, fill=txt_col, font=("Segoe UI", font_sz, "bold"))
 
     if hitboxes is not None and meta is not None:
         hitboxes.append((x_l, y_t, x_r, y_b, meta))
+
+    # Кнопка замочка блокировки размера прямо рядом с плашкой размера линии
+    if lock_toggle_meta is not None and clickable and not compact:
+        lx1 = x_r + 2
+        lx2 = lx1 + 18
+        lbg = "#DCFCE7" if is_locked else "#FEF3C7"
+        lbd = "#16A34A" if is_locked else "#F59E0B"
+        licon = "🔒" if is_locked else "🔓"
+        canvas.create_rectangle(lx1, y_t, lx2, y_b, fill=lbg, outline=lbd, width=1)
+        canvas.create_text((lx1 + lx2) / 2, my, text=licon, font=("Segoe UI", 8))
+        if hitboxes is not None:
+            hitboxes.append((lx1, y_t, lx2, y_b, lock_toggle_meta))
 
 
 def draw_circle_dim(canvas, center_scr, r_px, label,
@@ -1310,9 +1905,12 @@ def draw_circle_dim(canvas, center_scr, r_px, label,
 def render_user_shapes_on_canvas(canvas, shapes, view_key, ox, oy, scale,
                                  selected_id=None, erase_hover_ids=None,
                                  hitboxes=None, show_dims=True,
-                                 clickable_dims=False, compact=False):
-    """Отрисовывает пользовательские фигуры и их автоматические размеры."""
+                                 clickable_dims=False, compact=False, links=None):
+    """Отрисовывает пользовательские фигуры, их размеры и отступы привязанных линий."""
     hover_set = erase_hover_ids or set()
+    links_list = links or []
+    by_id = {s["id"]: s for s in shapes}
+
     for sh in shapes:
         is_erase_hover = sh["id"] in hover_set
         is_sel = (sh["id"] == selected_id)
@@ -1394,14 +1992,39 @@ def render_user_shapes_on_canvas(canvas, shapes, view_key, ox, oy, scale,
                         fill="#FFFFFF", outline=outline, width=1.2,
                     )
             if show_dims:
+                elinks = ConstraintSolver.get_line_edge_links(sh["id"], links_list)
+                is_bound = len(elinks) > 0
+                is_locked = sh.get("length_locked", False)
                 length = round(math.hypot(sh["x2"] - sh["x1"], sh["y2"] - sh["y1"]), 1)
                 if length >= 1.0:
-                    lbl = str(int(length) if length.is_integer() else length)
+                    val_s = str(int(length) if length.is_integer() else length)
+                    lbl = f"~{val_s}" if (is_bound and not is_locked) else val_s
                     off = -16 if compact else -22
                     draw_dim_segment(
                         canvas, (x1, y1), (x2, y2), off, lbl,
                         hitboxes, (sh["id"], "length"), clickable_dims, compact,
+                        lock_toggle_meta=(sh["id"], "toggle_length_lock") if is_bound else None,
+                        is_locked=is_locked,
                     )
+
+                # Отрисовка редактируемого размера ОТСТУПА от края для привязанной линии!
+                if is_bound:
+                    prim, _sec = ConstraintSolver.pick_primary_edge_link(sh["id"], by_id, links_list)
+                    if prim is not None and prim["host_id"] in by_id:
+                        e_pts = ConstraintSolver.get_edge_pts(by_id[prim["host_id"]], prim["edge_idx"])
+                        if e_pts:
+                            corner = e_pts[0] if prim["ref_end"] == 0 else e_pts[1]
+                            pt_on_e = ConstraintSolver.get_anchor_pos(sh, prim["key"])
+                            off_val = round(prim["offset"], 1)
+                            if off_val >= 0.5:
+                                c_scr = world_to_screen(corner[0], corner[1], view_key, ox, oy, scale)
+                                p_scr = world_to_screen(pt_on_e[0], pt_on_e[1], view_key, ox, oy, scale)
+                                o_lbl = str(int(off_val) if off_val.is_integer() else off_val)
+                                draw_dim_segment(
+                                    canvas, c_scr, p_scr, 22 if compact else 30, o_lbl,
+                                    hitboxes, (sh["id"], "edge_offset", prim),
+                                    clickable_dims, compact, color_scheme="purple",
+                                )
 
 
 def render_auto_view_on_canvas(canvas, auto_res, view_key, ox, oy, scale,
@@ -1414,13 +2037,11 @@ def render_auto_view_on_canvas(canvas, auto_res, view_key, ox, oy, scale,
     hid_col = "#86EFAC" if overlay_mode else "#475569"
     vis_dash = (6, 4) if overlay_mode else ()
 
-    # Невидимые (штриховые) линии
     for (u1, v1), (u2, v2) in auto_res["hidden_edges"]:
         x1, y1 = world_to_screen(u1, v1, view_key, ox, oy, scale)
         x2, y2 = world_to_screen(u2, v2, view_key, ox, oy, scale)
         canvas.create_line(x1, y1, x2, y2, fill=hid_col, width=1.4, dash=(6, 4))
 
-    # Видимые линии (внешний контур и ступеньки)
     for (u1, v1), (u2, v2) in auto_res["visible_edges"]:
         x1, y1 = world_to_screen(u1, v1, view_key, ox, oy, scale)
         x2, y2 = world_to_screen(u2, v2, view_key, ox, oy, scale)
@@ -1456,7 +2077,7 @@ def render_auto_view_on_canvas(canvas, auto_res, view_key, ox, oy, scale,
 
 
 # =====================================================================
-# РЕДАКТОР ОДНОЙ ПРОЕКЦИИ (ХОЛСТ + ИНСТРУМЕНТЫ + ЛАСТИК + РАЗМЕРЫ)
+# РЕДАКТОР ОДНОЙ ПРОЕКЦИИ (ХОЛСТ + ЛАСТИК + ПРИВЯЗКА/ЗАМОЧКИ + ЗУМ + ЛИНЕЙКА)
 # =====================================================================
 
 class ProjectionEditorFrame(ttk.Frame):
@@ -1469,6 +2090,8 @@ class ProjectionEditorFrame(ttk.Frame):
         self.tool = tk.StringVar(value="rect")
         self.is_hole = tk.BooleanVar(value=False)
         self.snap_grid = tk.BooleanVar(value=True)
+        self.snap_objects = tk.BooleanVar(value=True)
+        self.show_ruler = tk.BooleanVar(value=False)
         self.show_reference = tk.BooleanVar(value=False)
 
         self.selected_id = None
@@ -1477,14 +2100,28 @@ class ProjectionEditorFrame(ttk.Frame):
         self.moving_shape = None
         self.move_origin = None
         self.dim_hitboxes = []
+        self.lock_hitboxes = []
+        self.hovered_contact = None
+        self.snap_indicator = None  # ('vertex'|'edge', (u, v))
         self.undo_stack = []
 
-        # Состояние инструмента «Ластик»
+        # Ластик
         self.erasing = False
-        self.eraser_pos = None          # (u, v) в координатах чертежа
-        self.erase_hover_ids = set()    # ID фигур под ластиком
+        self.eraser_pos = None
+        self.erase_hover_ids = set()
         self._eraser_undo_pushed = False
         self._eraser_changed = False
+
+        # Зум и панорамирование
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._pan_start = None
+
+        # Передвижная и поворотная миллиметровая линейка (в координатах мира, мм)
+        self.ruler = {"x": 20.0, "y": 20.0, "length": 100.0, "angle": 0.0}
+        self._ruler_drag_mode = None  # 'move' | 'rotate' | None
+        self._ruler_drag_origin = None
 
         self.ox = 40.0
         self.oy = 40.0
@@ -1493,7 +2130,7 @@ class ProjectionEditorFrame(ttk.Frame):
         self._build_ui()
 
     def _build_ui(self):
-        # Верхняя панель навигации
+        # Верхняя панель навигации + Зум
         top = tk.Frame(self, bg="#FFFFFF", bd=0, highlightthickness=1, highlightbackground="#E2E8F0")
         top.pack(fill="x")
 
@@ -1504,13 +2141,26 @@ class ProjectionEditorFrame(ttk.Frame):
         self.title_lbl = tk.Label(
             top, text="", bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 12, "bold")
         )
-        self.title_lbl.pack(side="left", padx=10)
+        self.title_lbl.pack(side="left", padx=8)
 
         self.status_badge = tk.Label(
             top, text="", bg="#EFF6FF", fg="#1D4ED8",
             font=("Segoe UI", 9, "bold"), padx=10, pady=3,
         )
-        self.status_badge.pack(side="left", padx=8)
+        self.status_badge.pack(side="left", padx=6)
+
+        # Кнопки масштаба (справа)
+        zoom_bar = tk.Frame(top, bg="#FFFFFF")
+        zoom_bar.pack(side="right", padx=10)
+
+        ttk.Button(zoom_bar, text="−", width=3, command=lambda: self._zoom_step(1 / 1.2)).pack(side="left", padx=1)
+        self.zoom_lbl = tk.Label(
+            zoom_bar, text="100%", bg="#F8FAFC", fg="#334155",
+            font=("Segoe UI", 9, "bold"), width=6, relief="solid", bd=1,
+        )
+        self.zoom_lbl.pack(side="left", padx=2)
+        ttk.Button(zoom_bar, text="+", width=3, command=lambda: self._zoom_step(1.2)).pack(side="left", padx=1)
+        ttk.Button(zoom_bar, text="Сброс вида", command=self._reset_view).pack(side="left", padx=(4, 0))
 
         # Панель ручной проверки 3-й проекции
         self.check_panel = tk.Frame(top, bg="#FFFFFF")
@@ -1531,13 +2181,13 @@ class ProjectionEditorFrame(ttk.Frame):
         body = tk.Frame(self, bg="#F1F5F9")
         body.pack(fill="both", expand=True)
 
-        self.toolbar = tk.Frame(
-            body, bg="#FFFFFF", width=228,
-            highlightthickness=1, highlightbackground="#E2E8F0",
-        )
-        self.toolbar.pack(side="left", fill="y", padx=(0, 1))
-        self.toolbar.pack_propagate(False)
+        # Прокручиваемая левая панель инструментов (на случай небольших экранов)
+        left_wrap = tk.Frame(body, bg="#FFFFFF", width=244,
+                             highlightthickness=1, highlightbackground="#E2E8F0")
+        left_wrap.pack(side="left", fill="y", padx=(0, 1))
+        left_wrap.pack_propagate(False)
 
+        self.toolbar = left_wrap
         self._build_toolbar()
 
         canvas_wrap = tk.Frame(body, bg="#F1F5F9")
@@ -1561,12 +2211,22 @@ class ProjectionEditorFrame(ttk.Frame):
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
+        # Зум колёсиком и панорамирование ПКМ / СКМ
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", lambda e: self._zoom_at(e.x, e.y, 1.15))
+        self.canvas.bind("<Button-5>", lambda e: self._zoom_at(e.x, e.y, 1 / 1.15))
+        self.canvas.bind("<ButtonPress-2>", self._on_pan_press)
+        self.canvas.bind("<B2-Motion>", self._on_pan_drag)
+        self.canvas.bind("<ButtonRelease-2>", self._on_pan_release)
+        self.canvas.bind("<ButtonPress-3>", self._on_pan_press)
+        self.canvas.bind("<B3-Motion>", self._on_pan_drag)
+        self.canvas.bind("<ButtonRelease-3>", self._on_pan_release)
 
     def _build_toolbar(self):
         tk.Label(
             self.toolbar, text="Инструменты", bg="#FFFFFF", fg="#0F172A",
             font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", padx=14, pady=(12, 6))
+        ).pack(anchor="w", padx=14, pady=(10, 4))
 
         tools = [
             ("select", "👆 Выбор / Двигать", "#DBEAFE"),
@@ -1583,31 +2243,83 @@ class ProjectionEditorFrame(ttk.Frame):
                 indicatoron=False, bg="#F8FAFC", selectcolor=sel_bg,
                 fg="#0F172A", activebackground="#E0F2FE",
                 font=("Segoe UI", 9, "bold" if val == "eraser" else "normal"),
-                relief="flat", anchor="w", padx=12, pady=7,
+                relief="flat", anchor="w", padx=12, pady=5,
                 bd=1, highlightthickness=1, highlightbackground="#CBD5E1",
                 command=self._on_tool_change,
             )
-            rb.pack(fill="x", padx=12, pady=3)
+            rb.pack(fill="x", padx=12, pady=2)
             self.tool_btns.append(rb)
 
-        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=10)
+        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=7)
 
-        tk.Label(
-            self.toolbar, text="Параметры", bg="#FFFFFF", fg="#0F172A",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", padx=14, pady=(0, 4))
+        # Кнопки привязки к объекту и линейки
+        self.btn_obj_snap = tk.Checkbutton(
+            self.toolbar, text="🧲 Привязка к объекту",
+            variable=self.snap_objects, indicatoron=False,
+            bg="#F8FAFC", selectcolor="#DCFCE7", fg="#0F172A",
+            activebackground="#ECFDF5", font=("Segoe UI", 9, "bold"),
+            relief="flat", anchor="w", padx=10, pady=5,
+            bd=1, highlightthickness=1, highlightbackground="#86EFAC",
+            command=self.redraw,
+        )
+        self.btn_obj_snap.pack(fill="x", padx=12, pady=2)
+
+        ruler_row = tk.Frame(self.toolbar, bg="#FFFFFF")
+        ruler_row.pack(fill="x", padx=12, pady=2)
+        self.btn_ruler = tk.Checkbutton(
+            ruler_row, text="📐 Линейка (мм)",
+            variable=self.show_ruler, indicatoron=False,
+            bg="#F8FAFC", selectcolor="#FEF3C7", fg="#0F172A",
+            activebackground="#FFFBEB", font=("Segoe UI", 9, "bold"),
+            relief="flat", anchor="w", padx=10, pady=5,
+            bd=1, highlightthickness=1, highlightbackground="#FCD34D",
+            command=self.redraw,
+        )
+        self.btn_ruler.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            ruler_row, text="↻90°", width=5, command=self._rotate_ruler_90
+        ).pack(side="right", padx=(4, 0))
 
         self.chk_hole = ttk.Checkbutton(
             self.toolbar, text="Вырез / Отверстие", variable=self.is_hole
         )
-        self.chk_hole.pack(anchor="w", padx=14, pady=2)
+        self.chk_hole.pack(anchor="w", padx=14, pady=(5, 1))
 
         self.chk_snap = ttk.Checkbutton(
             self.toolbar, text="Привязка к сетке (5 мм)", variable=self.snap_grid
         )
-        self.chk_snap.pack(anchor="w", padx=14, pady=2)
+        self.chk_snap.pack(anchor="w", padx=14, pady=1)
 
-        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=10)
+        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=7)
+
+        # Контекстный блок для выбранной линии (блокировка/адаптация размера и привязки)
+        self.line_props_frame = tk.LabelFrame(
+            self.toolbar, text="Свойства выбранной линии", bg="#F8FAFC", fg="#334155",
+            font=("Segoe UI", 8, "bold"), padx=6, pady=5,
+        )
+        self.line_props_frame.pack(fill="x", padx=12, pady=2)
+
+        self.line_bind_info = tk.Label(
+            self.line_props_frame, text="Выберите линию на холсте",
+            bg="#F8FAFC", fg="#64748B", font=("Segoe UI", 8), justify="left", wraplength=196,
+        )
+        self.line_bind_info.pack(anchor="w", pady=(0, 4))
+
+        self.btn_lock_line_size = tk.Button(
+            self.line_props_frame, text="🔓 Размер адаптируется",
+            bg="#FEF3C7", fg="#92400E", font=("Segoe UI", 8, "bold"),
+            relief="flat", padx=6, pady=4, state="disabled",
+            command=self._toggle_selected_line_lock,
+        )
+        self.btn_lock_line_size.pack(fill="x", pady=2)
+
+        self.btn_link_touching = ttk.Button(
+            self.line_props_frame, text="🔗 Связать все касания",
+            command=self._link_all_touching_selected, state="disabled",
+        )
+        self.btn_link_touching.pack(fill="x", pady=2)
+
+        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=7)
 
         self.action_btns = []
         for text, cmd in [
@@ -1616,29 +2328,85 @@ class ProjectionEditorFrame(ttk.Frame):
             ("🧹 Очистить проекцию", self.clear_view),
         ]:
             b = ttk.Button(self.toolbar, text=text, command=cmd)
-            b.pack(fill="x", padx=12, pady=3)
+            b.pack(fill="x", padx=12, pady=2)
             self.action_btns.append(b)
 
-        ttk.Separator(self.toolbar, orient="horizontal").pack(fill="x", padx=12, pady=10)
-
         hint = (
-            "Подсказки:\n"
-            "• Нажмите на синий размер, чтобы изменить его в мм.\n"
-            "• Ластик: нажмите или проведите с зажатой ЛКМ по фигурам, чтобы стереть их.\n"
-            "• Голубой пунктир — линии связи от другой проекции."
+            "• Наведите на точку касания — появится замочек 🔓/🔒 для связи.\n"
+            "• Фиолетовый размер — отступ привязанной линии (можно ввести 10).\n"
+            "• Колёсико — масштаб, ПКМ — двигать лист."
         )
         tk.Label(
             self.toolbar, text=hint, bg="#F8FAFC", fg="#475569",
-            font=("Segoe UI", 8), justify="left", wraplength=192,
-            padx=8, pady=8, relief="solid", bd=1,
-        ).pack(fill="x", padx=12, pady=4)
+            font=("Segoe UI", 8), justify="left", wraplength=204,
+            padx=6, pady=6, relief="solid", bd=1,
+        ).pack(fill="x", padx=12, pady=(6, 8))
 
     def _on_tool_change(self):
         self.selected_id = None
         self.eraser_pos = None
         self.erase_hover_ids = set()
         self.erasing = False
+        self.snap_indicator = None
+        self._refresh_line_props_ui()
         self.redraw()
+
+    def _rotate_ruler_90(self):
+        if not self.show_ruler.get():
+            self.show_ruler.set(True)
+        deg = round(math.degrees(self.ruler["angle"]) / 90.0) * 90.0
+        self.ruler["angle"] = math.radians((deg + 90.0) % 360.0)
+        self.redraw()
+
+    def _zoom_step(self, factor):
+        w = max(200, self.canvas.winfo_width())
+        h = max(200, self.canvas.winfo_height())
+        self._zoom_at(w / 2.0, h / 2.0, factor)
+
+    def _reset_view(self):
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.zoom_lbl.config(text="100%")
+        self.redraw()
+
+    def _on_wheel(self, event):
+        factor = 1.15 if event.delta > 0 else (1.0 / 1.15)
+        self._zoom_at(event.x, event.y, factor)
+
+    def _zoom_at(self, sx, sy, factor):
+        new_zoom = max(0.5, min(6.0, self.zoom * factor))
+        if abs(new_zoom - self.zoom) < 1e-4:
+            return
+        u, v = screen_to_world(sx, sy, self.view_key, self.ox, self.oy, self.scale)
+        self.zoom = new_zoom
+        w = max(200, self.canvas.winfo_width())
+        h = max(200, self.canvas.winfo_height())
+        base_size = min(w - 92, h - 92)
+        new_scale = (base_size / WORLD_SIZE) * self.zoom
+        ox0 = (w - WORLD_SIZE * new_scale) / 2.0
+        oy0 = (h - WORLD_SIZE * new_scale) / 2.0
+        nx0, ny0 = world_to_screen(u, v, self.view_key, ox0, oy0, new_scale)
+        self.pan_x = sx - nx0
+        self.pan_y = sy - ny0
+        self.zoom_lbl.config(text=f"{round(self.zoom * 100)}%")
+        self.redraw()
+
+    def _on_pan_press(self, event):
+        self._pan_start = (event.x, event.y, self.pan_x, self.pan_y)
+        self.canvas.config(cursor="fleur")
+
+    def _on_pan_drag(self, event):
+        if self._pan_start is None:
+            return
+        x0, y0, px0, py0 = self._pan_start
+        self.pan_x = px0 + (event.x - x0)
+        self.pan_y = py0 + (event.y - y0)
+        self.redraw()
+
+    def _on_pan_release(self, _event):
+        self._pan_start = None
+        self.canvas.config(cursor="arrow")
 
     def open_view(self, view_key):
         self.view_key = view_key
@@ -1648,8 +2416,14 @@ class ProjectionEditorFrame(ttk.Frame):
         self.erasing = False
         self.eraser_pos = None
         self.erase_hover_ids = set()
+        self.hovered_contact = None
+        self.snap_indicator = None
         self.undo_stack = []
         self.show_reference.set(False)
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.zoom_lbl.config(text="100%")
 
         info = VIEW_INFO[view_key]
         self.title_lbl.config(text=f"{info['title']}  ({info['axes'][0]}, {info['axes'][1]})")
@@ -1679,33 +2453,48 @@ class ProjectionEditorFrame(ttk.Frame):
             self.check_panel.pack_forget()
             self._set_tools_state("normal")
 
+        self._refresh_line_props_ui()
         self.after(20, self.redraw)
 
     def _set_tools_state(self, state):
-        for w in self.tool_btns + self.action_btns + [self.chk_hole, self.chk_snap]:
+        for w in self.tool_btns + self.action_btns + [self.chk_hole, self.chk_snap, self.btn_obj_snap]:
             w.config(state=state)
+        if state == "disabled":
+            self.btn_lock_line_size.config(state="disabled")
+            self.btn_link_touching.config(state="disabled")
 
     def _get_shapes(self):
         if self.app.is_view_manual_target(self.view_key):
             return self.app.manual_third_shapes
         return self.app.views[self.view_key]
 
+    def _get_links(self):
+        if self.app.is_view_manual_target(self.view_key):
+            return self.app.manual_third_links
+        return self.app.links[self.view_key]
+
     def _push_undo(self):
-        self.undo_stack.append(copy.deepcopy(self._get_shapes()))
+        self.undo_stack.append((
+            copy.deepcopy(self._get_shapes()),
+            copy.deepcopy(self._get_links()),
+        ))
         if len(self.undo_stack) > 50:
             self.undo_stack.pop(0)
 
     def undo(self):
         if self.app.is_view_auto_locked(self.view_key) or not self.undo_stack:
             return
-        prev = self.undo_stack.pop()
+        prev_shapes, prev_links = self.undo_stack.pop()
         if self.app.is_view_manual_target(self.view_key):
-            self.app.manual_third_shapes = prev
+            self.app.manual_third_shapes = prev_shapes
+            self.app.manual_third_links = prev_links
         else:
-            self.app.views[self.view_key] = prev
+            self.app.views[self.view_key] = prev_shapes
+            self.app.links[self.view_key] = prev_links
             self.app.on_view_modified(self.view_key)
         self.selected_id = None
         self.erase_hover_ids = set()
+        self._refresh_line_props_ui()
         self.redraw()
 
     def delete_selected(self):
@@ -1713,10 +2502,13 @@ class ProjectionEditorFrame(ttk.Frame):
             return
         self._push_undo()
         shapes = self._get_shapes()
+        links = self._get_links()
         shapes[:] = [s for s in shapes if s["id"] != self.selected_id]
+        ConstraintSolver.prune_links(shapes, links)
         self.selected_id = None
         if not self.app.is_view_manual_target(self.view_key):
             self.app.on_view_modified(self.view_key)
+        self._refresh_line_props_ui()
         self.redraw()
 
     def clear_view(self):
@@ -1726,49 +2518,302 @@ class ProjectionEditorFrame(ttk.Frame):
             return
         self._push_undo()
         self._get_shapes().clear()
+        self._get_links().clear()
         self.selected_id = None
         self.erase_hover_ids = set()
         if not self.app.is_view_manual_target(self.view_key):
             self.app.on_view_modified(self.view_key)
+        self._refresh_line_props_ui()
         self.redraw()
 
+    def _refresh_line_props_ui(self):
+        if self.app.is_view_auto_locked(self.view_key) or self.selected_id is None:
+            self.line_bind_info.config(text="Выберите линию на холсте")
+            self.btn_lock_line_size.config(state="disabled", text="🔓 Размер адаптируется", bg="#F1F5F9", fg="#94A3B8")
+            self.btn_link_touching.config(state="disabled")
+            return
+
+        sh = next((s for s in self._get_shapes() if s["id"] == self.selected_id), None)
+        if sh is None:
+            self.line_bind_info.config(text="Выберите линию на холсте")
+            self.btn_lock_line_size.config(state="disabled")
+            self.btn_link_touching.config(state="disabled")
+            return
+
+        self.btn_link_touching.config(state="normal")
+        if sh["type"] != "line":
+            cnt = sum(
+                1 for lk in self._get_links()
+                if (lk["kind"] == "point_point" and sh["id"] in (lk["a"][0], lk["b"][0]))
+                or (lk["kind"] == "point_edge" and lk["host_id"] == sh["id"])
+            )
+            self.line_bind_info.config(text=f"Выбрана фигура • связей: {cnt}")
+            self.btn_lock_line_size.config(state="disabled", text="Доступно для линий", bg="#F1F5F9", fg="#94A3B8")
+            return
+
+        elinks = ConstraintSolver.get_line_edge_links(sh["id"], self._get_links())
+        locked = sh.get("length_locked", False)
+        length = round(math.hypot(sh["x2"] - sh["x1"], sh["y2"] - sh["y1"]), 1)
+        if len(elinks) == 2:
+            info = f"Привязаны оба конца ({length} мм)"
+        elif len(elinks) == 1:
+            lk = next(iter(elinks.values()))
+            info = f"Привязан 1 конец • отступ {round(lk['offset'], 1)} мм"
+        else:
+            info = f"Линия {length} мм (нет привязок к рёбрам)"
+        self.line_bind_info.config(text=info)
+
+        if locked:
+            self.btn_lock_line_size.config(
+                state="normal", text="🔒 Размер заблокирован",
+                bg="#DCFCE7", fg="#166534",
+            )
+        else:
+            self.btn_lock_line_size.config(
+                state="normal", text="🔓 Размер меняется (авто)",
+                bg="#FEF3C7", fg="#92400E",
+            )
+
+    def _toggle_selected_line_lock(self):
+        if self.selected_id is None:
+            return
+        self._toggle_line_length_lock(self.selected_id)
+
+    def _toggle_line_length_lock(self, shape_id):
+        sh = next((s for s in self._get_shapes() if s["id"] == shape_id), None)
+        if not sh or sh["type"] != "line":
+            return
+        self._push_undo()
+        new_state = not sh.get("length_locked", False)
+        sh["length_locked"] = new_state
+        if new_state:
+            sh["locked_length"] = round(
+                math.hypot(sh["x2"] - sh["x1"], sh["y2"] - sh["y1"]), 2
+            )
+        self._refresh_line_props_ui()
+        self.redraw()
+
+    def _link_all_touching_selected(self):
+        """Связывает все точки соприкосновения выбранной фигуры с соседними объектами."""
+        if self.selected_id is None:
+            return
+        shapes = self._get_shapes()
+        links = self._get_links()
+        cands = ConstraintSolver.find_contact_candidates(shapes, links, tol=OBJ_SNAP_TOL)
+        to_add = [
+            c for c in cands
+            if not c["linked"] and (
+                (c["kind"] == "point_point" and self.selected_id in (c["a"][0], c["b"][0]))
+                or (c["kind"] == "point_edge" and c["line_id"] == self.selected_id)
+            )
+        ]
+        if not to_add:
+            messagebox.showinfo(
+                "Привязка", "Рядом с выбранной фигурой нет несвязанных точек касания.", parent=self
+            )
+            return
+        self._push_undo()
+        for c in to_add:
+            self._apply_toggle_contact(c, push_undo=False)
+        self._refresh_line_props_ui()
+        self.redraw()
+
+    def _apply_toggle_contact(self, cand, push_undo=True):
+        """Включает или снимает замочек для выбранного контакта."""
+        shapes = self._get_shapes()
+        links = self._get_links()
+        by_id = {s["id"]: s for s in shapes}
+
+        if push_undo:
+            self._push_undo()
+
+        if cand["linked"] and cand["link_idx"] is not None:
+            if 0 <= cand["link_idx"] < len(links):
+                links.pop(cand["link_idx"])
+        else:
+            if cand["kind"] == "point_point":
+                sa = by_id.get(cand["a"][0])
+                sb = by_id.get(cand["b"][0])
+                if not sa or not sb:
+                    return
+                # Сводим точки в точное совпадение
+                pa = ConstraintSolver.get_anchor_pos(sa, cand["a"][1])
+                pb = ConstraintSolver.get_anchor_pos(sb, cand["b"][1])
+                if sa["type"] == "line":
+                    ConstraintSolver.set_line_endpoint(sa, cand["a"][1], pb[0], pb[1])
+                elif sb["type"] == "line":
+                    ConstraintSolver.set_line_endpoint(sb, cand["b"][1], pa[0], pa[1])
+                else:
+                    ConstraintSolver.translate_shape(sb, pa[0] - pb[0], pa[1] - pb[1])
+                links.append({"kind": "point_point", "a": cand["a"], "b": cand["b"]})
+            elif cand["kind"] == "point_edge":
+                sl = by_id.get(cand["line_id"])
+                sh = by_id.get(cand["host_id"])
+                if not sl or not sh:
+                    return
+                # Заменяем прежнюю привязку этого конца линии, если была
+                links[:] = [
+                    lk for lk in links
+                    if not (lk["kind"] == "point_edge"
+                            and lk["line_id"] == cand["line_id"]
+                            and lk["key"] == cand["key"])
+                ]
+                new_lk = ConstraintSolver.create_point_edge_link(
+                    sl, cand["key"], sh, cand["edge_idx"]
+                )
+                links.append(new_lk)
+
+        if not self.app.is_view_manual_target(self.view_key):
+            self.app.on_view_modified(self.view_key)
+        self._refresh_line_props_ui()
+
     def _snap_point(self, u, v, exclude_id=None):
+        """Привязка к вершинам и рёбрам объектов (если включена) и к сетке."""
         u = max(0.0, min(float(WORLD_SIZE), u))
         v = max(0.0, min(float(WORLD_SIZE), v))
+        self.snap_indicator = None
 
-        # 1. Привязка к существующим вершинам (радиус 4 мм)
-        best_pt = None
-        best_d = 4.0
-        for sh in self._get_shapes():
-            if sh["id"] == exclude_id:
-                continue
-            pts = []
-            if sh["type"] == "line":
-                pts = [(sh["x1"], sh["y1"]), (sh["x2"], sh["y2"])]
-            elif sh["type"] in ("rect", "square"):
-                pts = [
-                    (sh["x1"], sh["y1"]), (sh["x2"], sh["y1"]),
-                    (sh["x2"], sh["y2"]), (sh["x1"], sh["y2"]),
-                ]
-            elif sh["type"] == "circle":
-                pts = [(sh["cx"], sh["cy"])]
-            for px, py in pts:
-                d = math.hypot(px - u, py - v)
-                if d < best_d:
-                    best_d = d
-                    best_pt = (px, py)
+        if self.snap_objects.get():
+            tol = max(2.2, OBJ_SNAP_TOL / max(0.8, self.zoom ** 0.5))
+            # 1. Привязка к вершинам и центрам объектов
+            best_pt = None
+            best_d = tol
+            for sh in self._get_shapes():
+                if sh["id"] == exclude_id:
+                    continue
+                for _k, (px, py) in ConstraintSolver.get_shape_anchors(sh):
+                    d = math.hypot(px - u, py - v)
+                    if d < best_d:
+                        best_d = d
+                        best_pt = (px, py)
+            if best_pt is not None:
+                self.snap_indicator = ("vertex", best_pt)
+                return best_pt
 
-        if best_pt is not None:
-            return best_pt
+            # 2. Привязка к рёбрам (отрезкам и сторонам прямоугольников)
+            best_edge_pt = None
+            best_ed = tol
+            for sh in self._get_shapes():
+                if sh["id"] == exclude_id:
+                    continue
+                for _eidx, (ea, eb) in ConstraintSolver.get_shape_edges(sh):
+                    d, _t, proj = ProjectionEngine._project_point_on_seg((u, v), ea, eb)
+                    if d < best_ed:
+                        best_ed = d
+                        best_edge_pt = proj
+            if best_edge_pt is not None:
+                self.snap_indicator = ("edge", best_edge_pt)
+                return (round(best_edge_pt[0], 2), round(best_edge_pt[1], 2))
 
-        # 2. Привязка к сетке
+        # 3. Привязка к сетке
         if self.snap_grid.get():
-            u = round(u / SNAP_STEP) * SNAP_STEP
-            v = round(v / SNAP_STEP) * SNAP_STEP
+            step = 1.0 if self.zoom >= 2.2 else float(SNAP_STEP)
+            u = round(u / step) * step
+            v = round(v / step) * step
         else:
             u = round(u, 1)
             v = round(v, 1)
         return float(u), float(v)
+
+    # ---------------- Геометрия и управление миллиметровой линейкой ----------------
+
+    def _get_ruler_screen_geom(self):
+        """Возвращает экранную геометрию линейки: p0, p1, su, sn, slen, rh, rot_handle."""
+        rx, ry = self.ruler["x"], self.ruler["y"]
+        ln = self.ruler["length"]
+        ang = self.ruler["angle"]
+        ex = rx + math.cos(ang) * ln
+        ey = ry + math.sin(ang) * ln
+        p0 = world_to_screen(rx, ry, self.view_key, self.ox, self.oy, self.scale)
+        p1 = world_to_screen(ex, ey, self.view_key, self.ox, self.oy, self.scale)
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        slen = max(1.0, math.hypot(dx, dy))
+        su = (dx / slen, dy / slen)
+        sn = (-su[1], su[0])  # Вниз от измерительной кромки
+        rh = 36.0
+        rot_h = (p1[0] + su[0] * 16.0 + sn[0] * (rh * 0.5),
+                 p1[1] + su[1] * 16.0 + sn[1] * (rh * 0.5))
+        return p0, p1, su, sn, slen, rh, rot_h
+
+    def _hit_ruler(self, sx, sy):
+        if not self.show_ruler.get():
+            return None
+        p0, _p1, su, sn, slen, rh, rot_h = self._get_ruler_screen_geom()
+        if math.hypot(sx - rot_h[0], sy - rot_h[1]) <= 13.0:
+            return "rotate"
+        loc_x = (sx - p0[0]) * su[0] + (sy - p0[1]) * su[1]
+        loc_y = (sx - p0[0]) * sn[0] + (sy - p0[1]) * sn[1]
+        if -5.0 <= loc_x <= slen + 5.0 and -5.0 <= loc_y <= rh + 5.0:
+            return "move"
+        return None
+
+    def _draw_ruler(self):
+        if not self.show_ruler.get():
+            return
+        p0, p1, su, sn, slen, rh, rot_h = self._get_ruler_screen_geom()
+        c0 = p0
+        c1 = p1
+        c2 = (p1[0] + sn[0] * rh, p1[1] + sn[1] * rh)
+        c3 = (p0[0] + sn[0] * rh, p0[1] + sn[1] * rh)
+
+        # Корпус линейки
+        self.canvas.create_polygon(
+            c0[0], c0[1], c1[0], c1[1], c2[0], c2[1], c3[0], c3[1],
+            fill="#FEF3C7", outline="#D97706", width=1.6, stipple="gray75",
+        )
+        # Чёткая верхняя измерительная кромка
+        self.canvas.create_line(c0[0], c0[1], c1[0], c1[1], fill="#B45309", width=2.0)
+
+        # Миллиметровые деления (1 мм, 5 мм, 10 мм)
+        total_mm = int(self.ruler["length"])
+        px_per_mm = slen / max(1.0, self.ruler["length"])
+        mm_step = 1 if px_per_mm >= 2.3 else (2 if px_per_mm >= 1.3 else 5)
+
+        for mm in range(0, total_mm + 1, mm_step):
+            frac = mm / self.ruler["length"]
+            bx = p0[0] + (p1[0] - p0[0]) * frac
+            by = p0[1] + (p1[1] - p0[1]) * frac
+            if mm % 10 == 0:
+                tick_len = 13.0
+                tw = 1.4
+            elif mm % 5 == 0:
+                tick_len = 9.0
+                tw = 1.1
+            else:
+                tick_len = 5.5
+                tw = 0.9
+            tx = bx + sn[0] * tick_len
+            ty = by + sn[1] * tick_len
+            self.canvas.create_line(bx, by, tx, ty, fill="#78350F", width=tw)
+
+            if mm % 10 == 0 and (px_per_mm * 10 >= 22 or mm % 20 == 0):
+                lx = bx + sn[0] * 23.0
+                ly = by + sn[1] * 23.0
+                self.canvas.create_text(
+                    lx, ly, text=str(mm), fill="#78350F", font=("Segoe UI", 8, "bold")
+                )
+
+        # Ручка поворота справа от линейки
+        self.canvas.create_oval(
+            rot_h[0] - 10, rot_h[1] - 10, rot_h[0] + 10, rot_h[1] + 10,
+            fill="#FFFBEB", outline="#D97706", width=1.5,
+        )
+        self.canvas.create_text(
+            rot_h[0], rot_h[1], text="↻", fill="#B45309", font=("Segoe UI", 10, "bold")
+        )
+
+        # Индикатор угла линейки
+        deg = round(math.degrees(self.ruler["angle"]) % 360.0, 1)
+        if deg > 180.0:
+            deg -= 360.0
+        mx = (c2[0] + c3[0]) / 2.0
+        my = (c2[1] + c3[1]) / 2.0
+        self.canvas.create_text(
+            mx, my - sn[1] * 4, text=f"{deg:g}° (мм)",
+            fill="#92400E", font=("Segoe UI", 7),
+        )
+
+    # ---------------- Поиск попаданий и редактирование размеров ----------------
 
     def _hit_dimension(self, sx, sy):
         for x_l, y_t, x_r, y_b, meta in reversed(self.dim_hitboxes):
@@ -1776,8 +2821,13 @@ class ProjectionEditorFrame(ttk.Frame):
                 return meta
         return None
 
+    def _hit_lock_badge(self, sx, sy):
+        for x_l, y_t, x_r, y_b, cand in reversed(self.lock_hitboxes):
+            if x_l <= sx <= x_r and y_t <= sy <= y_b:
+                return cand
+        return None
+
     def _shape_touches_point(self, sh, u, v, tol=4.0):
-        """Проверяет, касается ли точка (u, v) с допуском tol заданной фигуры."""
         t = sh["type"]
         if t in ("rect", "square"):
             x0, x1 = min(sh["x1"], sh["x2"]), max(sh["x1"], sh["x2"])
@@ -1793,45 +2843,47 @@ class ProjectionEditorFrame(ttk.Frame):
         return False
 
     def _hit_shape(self, u, v, tol=4.0):
+        scaled_tol = max(1.8, tol / max(0.8, self.zoom ** 0.5))
+        # Линии проверяем первыми, чтобы внутренние линии внутри прямоугольника легко выбирались
         for sh in reversed(self._get_shapes()):
-            if self._shape_touches_point(sh, u, v, tol=tol):
+            if sh["type"] == "line" and self._shape_touches_point(sh, u, v, tol=scaled_tol):
+                return sh
+        for sh in reversed(self._get_shapes()):
+            if sh["type"] != "line" and self._shape_touches_point(sh, u, v, tol=scaled_tol):
                 return sh
         return None
 
     def _shapes_under_eraser(self, u, v):
-        """Возвращает список фигур, попадающих под круг ластика."""
         hits = []
+        rad = ERASER_RADIUS / max(0.7, self.zoom ** 0.5)
         for sh in self._get_shapes():
             t = sh["type"]
             if t == "line":
                 d, _, _ = ProjectionEngine._project_point_on_seg(
                     (u, v), (sh["x1"], sh["y1"]), (sh["x2"], sh["y2"])
                 )
-                if d <= ERASER_RADIUS:
+                if d <= rad:
                     hits.append(sh)
             elif t in ("rect", "square"):
                 x0, x1 = min(sh["x1"], sh["x2"]), max(sh["x1"], sh["x2"])
                 y0, y1 = min(sh["y1"], sh["y2"]), max(sh["y1"], sh["y2"])
-                # Касание любой стороны контура или клик по области фигуры
                 edges = [
                     ((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
                     ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0)),
                 ]
                 near_edge = any(
-                    ProjectionEngine._project_point_on_seg((u, v), a, b)[0] <= ERASER_RADIUS
+                    ProjectionEngine._project_point_on_seg((u, v), a, b)[0] <= rad
                     for a, b in edges
                 )
                 inside = (x0 <= u <= x1 and y0 <= v <= y1)
                 if near_edge or inside:
                     hits.append(sh)
             elif t == "circle":
-                dist_c = math.hypot(u - sh["cx"], v - sh["cy"])
-                if dist_c <= sh["r"] + ERASER_RADIUS:
+                if math.hypot(u - sh["cx"], v - sh["cy"]) <= sh["r"] + rad:
                     hits.append(sh)
         return hits
 
     def _erase_at(self, u, v):
-        """Стирает все фигуры, задетые ластиком в точке (u, v)."""
         hits = self._shapes_under_eraser(u, v)
         if not hits:
             return False
@@ -1841,17 +2893,58 @@ class ProjectionEditorFrame(ttk.Frame):
 
         hit_ids = {s["id"] for s in hits}
         shapes = self._get_shapes()
+        links = self._get_links()
         shapes[:] = [s for s in shapes if s["id"] not in hit_ids]
+        ConstraintSolver.prune_links(shapes, links)
         if self.selected_id in hit_ids:
             self.selected_id = None
         self.erase_hover_ids = set()
         self._eraser_changed = True
         return True
 
-    def _edit_dimension(self, shape_id, dim_kind):
+    def _edit_dimension(self, meta):
+        shape_id = meta[0]
+        dim_kind = meta[1]
+
+        if dim_kind == "toggle_length_lock":
+            self._toggle_line_length_lock(shape_id)
+            return
+
         shapes = self._get_shapes()
+        links = self._get_links()
         target = next((s for s in shapes if s["id"] == shape_id), None)
         if target is None:
+            return
+
+        # Редактирование отступа привязанной линии от края (например, 10 мм!)
+        if dim_kind == "edge_offset":
+            link_obj = meta[2]
+            host = next((s for s in shapes if s["id"] == link_obj["host_id"]), None)
+            e_pts = ConstraintSolver.get_edge_pts(host, link_obj["edge_idx"]) if host else None
+            max_off = round(ConstraintSolver._dist(*e_pts), 1) if e_pts else float(WORLD_SIZE)
+            new_off = simpledialog.askfloat(
+                "Отступ привязанной линии",
+                "Введите отступ от края (мм):",
+                initialvalue=round(link_obj["offset"], 1),
+                minvalue=0.0,
+                maxvalue=max(1.0, max_off),
+                parent=self,
+            )
+            if new_off is None:
+                return
+            self._push_undo()
+            # Находим актуальную ссылку в списке links
+            for lk in links:
+                if (lk["kind"] == "point_edge"
+                        and lk["line_id"] == link_obj["line_id"]
+                        and lk["key"] == link_obj["key"]):
+                    lk["offset"] = round(new_off, 2)
+                    break
+            ConstraintSolver.solve_point_edge_lines(shapes, links)
+            if not self.app.is_view_manual_target(self.view_key):
+                self.app.on_view_modified(self.view_key)
+            self._refresh_line_props_ui()
+            self.redraw()
             return
 
         labels = {
@@ -1872,7 +2965,7 @@ class ProjectionEditorFrame(ttk.Frame):
             "Корректировка размера",
             f"{prompt}:",
             initialvalue=round(cur_val, 1),
-            minvalue=2.0,
+            minvalue=1.0,
             maxvalue=float(WORLD_SIZE),
             parent=self,
         )
@@ -1895,28 +2988,88 @@ class ProjectionEditorFrame(ttk.Frame):
         elif dim_kind == "diameter":
             target["r"] = new_val / 2.0
         elif dim_kind == "length":
-            dx = target["x2"] - target["x1"]
-            dy = target["y2"] - target["y1"]
-            cur = math.hypot(dx, dy)
-            if cur < 1e-6:
-                dx, dy, cur = 1.0, 0.0, 1.0
-            target["x2"] = max(0.0, min(float(WORLD_SIZE), target["x1"] + dx / cur * new_val))
-            target["y2"] = max(0.0, min(float(WORLD_SIZE), target["y1"] + dy / cur * new_val))
+            elinks = ConstraintSolver.get_line_edge_links(target["id"], links)
+            if len(elinks) == 2:
+                # Линия между двумя рёбрами: фиксируем размер и подбираем положение
+                target["length_locked"] = True
+                target["locked_length"] = new_val
+                ConstraintSolver.solve_locked_length_between_edges(target, shapes, links)
+            else:
+                dx = target["x2"] - target["x1"]
+                dy = target["y2"] - target["y1"]
+                cur = math.hypot(dx, dy)
+                if cur < 1e-6:
+                    dx, dy, cur = 1.0, 0.0, 1.0
+                target["x2"] = max(0.0, min(float(WORLD_SIZE), target["x1"] + dx / cur * new_val))
+                target["y2"] = max(0.0, min(float(WORLD_SIZE), target["y1"] + dy / cur * new_val))
+                if target.get("length_locked", False):
+                    target["locked_length"] = new_val
+
+        # Пересчитываем все связанные объекты и привязанные линии!
+        ConstraintSolver.solve_after_shape_change(shapes, links, target["id"])
 
         if not self.app.is_view_manual_target(self.view_key):
             self.app.on_view_modified(self.view_key)
+        self._refresh_line_props_ui()
         self.redraw()
 
+    # ---------------- События мыши ----------------
+
     def _on_leave(self, _event):
+        changed = False
         if self.tool.get() == "eraser" and self.eraser_pos is not None:
             self.eraser_pos = None
             self.erase_hover_ids = set()
+            changed = True
+        if self.hovered_contact is not None:
+            self.hovered_contact = None
+            changed = True
+        if self.snap_indicator is not None:
+            self.snap_indicator = None
+            changed = True
+        if changed:
             self.redraw()
+
+    def _update_hovered_contact(self, sx, sy):
+        """Определяет точку касания под курсором, чтобы показать рядом замочек 🔓/🔒."""
+        if not self.snap_objects.get() or self.app.is_view_auto_locked(self.view_key):
+            self.hovered_contact = None
+            return
+
+        # Если курсор уже над самим значком замочка — оставляем его видимым
+        badge_hit = self._hit_lock_badge(sx, sy)
+        if badge_hit is not None:
+            self.hovered_contact = badge_hit
+            return
+
+        cands = ConstraintSolver.find_contact_candidates(
+            self._get_shapes(), self._get_links(), tol=OBJ_SNAP_TOL
+        )
+        best = None
+        best_px = 18.0
+        for c in cands:
+            cx, cy = world_to_screen(c["pt"][0], c["pt"][1], self.view_key, self.ox, self.oy, self.scale)
+            d = math.hypot(sx - cx, sy - cy)
+            if d < best_px:
+                best_px = d
+                best = c
+        self.hovered_contact = best
 
     def _on_motion(self, event):
         u, v = screen_to_world(event.x, event.y, self.view_key, self.ox, self.oy, self.scale)
         axes = VIEW_INFO[self.view_key]["axes"]
-        self.coord_lbl.config(text=f"{axes[0]} = {u:.1f} мм    {axes[1]} = {v:.1f} мм")
+        self.coord_lbl.config(
+            text=f"{axes[0]} = {u:.1f} мм    {axes[1]} = {v:.1f} мм    |    Масштаб: {round(self.zoom * 100)}%"
+        )
+
+        # Наведение на линейку
+        rhit = self._hit_ruler(event.x, event.y)
+        if rhit == "rotate":
+            self.canvas.config(cursor="exchange")
+            return
+        if rhit == "move":
+            self.canvas.config(cursor="fleur")
+            return
 
         if self.app.is_view_auto_locked(self.view_key):
             self.canvas.config(cursor="arrow")
@@ -1927,24 +3080,42 @@ class ProjectionEditorFrame(ttk.Frame):
             self.canvas.config(cursor="circle")
             self.eraser_pos = (u, v)
             self.erase_hover_ids = {s["id"] for s in self._shapes_under_eraser(u, v)}
+            self.hovered_contact = None
             self.redraw()
             return
 
-        if self._hit_dimension(event.x, event.y):
+        prev_contact = self.hovered_contact
+        self._update_hovered_contact(event.x, event.y)
+
+        if self._hit_lock_badge(event.x, event.y) is not None or self._hit_dimension(event.x, event.y) is not None:
             self.canvas.config(cursor="hand2")
         elif tool == "select":
             self.canvas.config(cursor="fleur" if self._hit_shape(u, v) else "arrow")
         else:
             self.canvas.config(cursor="crosshair")
+            # Показываем предпросмотр привязки к объекту при наведении инструмента рисования
+            if self.snap_objects.get():
+                self._snap_point(u, v)
+
+        if prev_contact != self.hovered_contact or self.snap_indicator is not None:
+            self.redraw()
 
     def _on_press(self, event):
+        # 1. Взаимодействие с линейкой работает поверх любых инструментов
+        rhit = self._hit_ruler(event.x, event.y)
+        if rhit is not None:
+            u, v = screen_to_world(event.x, event.y, self.view_key, self.ox, self.oy, self.scale)
+            self._ruler_drag_mode = rhit
+            self._ruler_drag_origin = (u, v, self.ruler["x"], self.ruler["y"])
+            return
+
         if self.app.is_view_auto_locked(self.view_key):
             return
 
         u, v = screen_to_world(event.x, event.y, self.view_key, self.ox, self.oy, self.scale)
         tool = self.tool.get()
 
-        # Инструмент «Ластик»
+        # 2. Ластик
         if tool == "eraser":
             self.erasing = True
             self._eraser_undo_pushed = False
@@ -1954,32 +3125,75 @@ class ProjectionEditorFrame(ttk.Frame):
             self.redraw()
             return
 
-        # Клик по размерной плашке работает с любым инструментом рисования/выбора
-        dim_hit = self._hit_dimension(event.x, event.y)
-        if dim_hit is not None:
-            self._edit_dimension(*dim_hit)
+        # 3. Клик по замочку связи 🔓/🔒
+        lock_hit = self._hit_lock_badge(event.x, event.y)
+        if lock_hit is not None:
+            self._apply_toggle_contact(lock_hit, push_undo=True)
+            self._update_hovered_contact(event.x, event.y)
+            self.redraw()
             return
 
+        # 4. Клик по размеру / отступу / замочку длины
+        dim_hit = self._hit_dimension(event.x, event.y)
+        if dim_hit is not None:
+            self._edit_dimension(dim_hit)
+            return
+
+        # 5. Выбор и перетаскивание
         if tool == "select":
             sh = self._hit_shape(u, v)
             self.selected_id = sh["id"] if sh else None
             if sh:
                 self._push_undo()
                 self.moving_shape = sh
-                self.move_origin = (u, v, copy.deepcopy(sh))
+                self.move_origin = (
+                    u, v,
+                    copy.deepcopy(self._get_shapes()),
+                    copy.deepcopy(self._get_links()),
+                )
+            self._refresh_line_props_ui()
             self.redraw()
             return
 
+        # 6. Рисование новой фигуры
         pt = self._snap_point(u, v)
         self.drag_start = pt
         self.drag_current = pt
         self.selected_id = None
+        self._refresh_line_props_ui()
         self.redraw()
 
     def _on_drag(self, event):
+        u, v = screen_to_world(event.x, event.y, self.view_key, self.ox, self.oy, self.scale)
+
+        # Перемещение или поворот линейки
+        if self._ruler_drag_mode is not None:
+            if self._ruler_drag_mode == "move":
+                ou, ov, rx0, ry0 = self._ruler_drag_origin
+                nx, ny = rx0 + (u - ou), ry0 + (v - ov)
+                # Если включена привязка к объекту — начало линейки мягко прилипает к вершинам
+                if self.snap_objects.get():
+                    best_d = 3.0
+                    for sh in self._get_shapes():
+                        for _k, (px, py) in ConstraintSolver.get_shape_anchors(sh):
+                            d = math.hypot(px - nx, py - ny)
+                            if d < best_d:
+                                best_d = d
+                                nx, ny = px, py
+                self.ruler["x"], self.ruler["y"] = nx, ny
+            elif self._ruler_drag_mode == "rotate":
+                ang = math.atan2(v - self.ruler["y"], u - self.ruler["x"])
+                # Мягкая привязка к углам, кратным 15° (в пределах 3°)
+                deg = math.degrees(ang)
+                nearest15 = round(deg / 15.0) * 15.0
+                if abs(deg - nearest15) < 3.0:
+                    ang = math.radians(nearest15)
+                self.ruler["angle"] = ang
+            self.redraw()
+            return
+
         if self.app.is_view_auto_locked(self.view_key):
             return
-        u, v = screen_to_world(event.x, event.y, self.view_key, self.ox, self.oy, self.scale)
 
         if self.erasing:
             self.eraser_pos = (u, v)
@@ -1988,26 +3202,40 @@ class ProjectionEditorFrame(ttk.Frame):
             return
 
         if self.moving_shape is not None and self.move_origin is not None:
-            ou, ov, orig = self.move_origin
+            ou, ov, snap_shapes, snap_links = self.move_origin
             du, dv = u - ou, v - ov
-            if self.snap_grid.get():
-                du = round(du / SNAP_STEP) * SNAP_STEP
-                dv = round(dv / SNAP_STEP) * SNAP_STEP
-            sh = self.moving_shape
-            if sh["type"] in ("rect", "square", "line"):
-                sh["x1"] = max(0.0, min(float(WORLD_SIZE), orig["x1"] + du))
-                sh["x2"] = max(0.0, min(float(WORLD_SIZE), orig["x2"] + du))
-                sh["y1"] = max(0.0, min(float(WORLD_SIZE), orig["y1"] + dv))
-                sh["y2"] = max(0.0, min(float(WORLD_SIZE), orig["y2"] + dv))
-            elif sh["type"] == "circle":
-                sh["cx"] = max(0.0, min(float(WORLD_SIZE), orig["cx"] + du))
-                sh["cy"] = max(0.0, min(float(WORLD_SIZE), orig["cy"] + dv))
+
+            # Восстанавливаем чистое состояние начала перетаскивания, чтобы не было накопления погрешностей
+            shapes = self._get_shapes()
+            links = self._get_links()
+            shapes[:] = copy.deepcopy(snap_shapes)
+            links[:] = copy.deepcopy(snap_links)
+            sh = next((s for s in shapes if s["id"] == self.selected_id), None)
+            orig_sh = next((s for s in snap_shapes if s["id"] == self.selected_id), None)
+            if sh is None or orig_sh is None:
+                return
+            self.moving_shape = sh
+
+            # Особый случай: линия привязана к рёбрам других объектов
+            if sh["type"] == "line" and ConstraintSolver.get_line_edge_links(sh["id"], links):
+                ConstraintSolver.drag_bound_line(
+                    sh, orig_sh, du, dv, shapes, links, snap_1mm=self.snap_grid.get()
+                )
+            else:
+                if self.snap_grid.get():
+                    step = 1.0 if self.zoom >= 2.2 else float(SNAP_STEP)
+                    du = round(du / step) * step
+                    dv = round(dv / step) * step
+                ConstraintSolver.translate_shape(sh, du, dv)
+                ConstraintSolver.solve_after_shape_change(shapes, links, sh["id"])
+
+            self._refresh_line_props_ui()
             self.redraw()
             return
 
         if self.drag_start is not None:
             pt = self._snap_point(u, v)
-            if self.tool.get() == "line":
+            if self.tool.get() == "line" and self.snap_indicator is None:
                 dx = abs(pt[0] - self.drag_start[0])
                 dy = abs(pt[1] - self.drag_start[1])
                 if dx < 2.5 and dy >= 5.0:
@@ -2018,6 +3246,11 @@ class ProjectionEditorFrame(ttk.Frame):
             self.redraw()
 
     def _on_release(self, _event):
+        if self._ruler_drag_mode is not None:
+            self._ruler_drag_mode = None
+            self._ruler_drag_origin = None
+            return
+
         if self.app.is_view_auto_locked(self.view_key):
             return
 
@@ -2028,6 +3261,7 @@ class ProjectionEditorFrame(ttk.Frame):
                 self._eraser_changed = False
                 if not self.app.is_view_manual_target(self.view_key):
                     self.app.on_view_modified(self.view_key)
+            self._refresh_line_props_ui()
             self.redraw()
             return
 
@@ -2036,6 +3270,7 @@ class ProjectionEditorFrame(ttk.Frame):
             self.move_origin = None
             if not self.app.is_view_manual_target(self.view_key):
                 self.app.on_view_modified(self.view_key)
+            self._refresh_line_props_ui()
             self.redraw()
             return
 
@@ -2046,6 +3281,7 @@ class ProjectionEditorFrame(ttk.Frame):
         x2, y2 = self.drag_current
         self.drag_start = None
         self.drag_current = None
+        self.snap_indicator = None
 
         tool = self.tool.get()
         new_shape = None
@@ -2057,6 +3293,7 @@ class ProjectionEditorFrame(ttk.Frame):
                     "type": "line",
                     "x1": x1, "y1": y1, "x2": x2, "y2": y2,
                     "hole": self.is_hole.get(),
+                    "length_locked": False,
                 }
         elif tool == "rect":
             if abs(x2 - x1) >= 2.0 and abs(y2 - y1) >= 2.0:
@@ -2101,6 +3338,7 @@ class ProjectionEditorFrame(ttk.Frame):
             self.selected_id = new_shape["id"]
             if not self.app.is_view_manual_target(self.view_key):
                 self.app.on_view_modified(self.view_key)
+        self._refresh_line_props_ui()
         self.redraw()
 
     def _run_verification(self):
@@ -2150,25 +3388,96 @@ class ProjectionEditorFrame(ttk.Frame):
             x1, _ = world_to_screen(WORLD_SIZE, v, self.view_key, self.ox, self.oy, self.scale)
             self.canvas.create_line(x0, y, x1, y, fill="#06B6D4", width=1, dash=(4, 4))
 
+    def _draw_links_and_locks(self):
+        """Отрисовывает индикаторы активных связей и всплывающий замочек при наведении."""
+        if self.app.is_view_auto_locked(self.view_key):
+            return
+
+        shapes = self._get_shapes()
+        links = self._get_links()
+        by_id = {s["id"]: s for s in shapes}
+
+        # 1. Постоянные компактные маркеры уже связанных точек
+        for lk in links:
+            pt = None
+            if lk["kind"] == "point_point" and lk["a"][0] in by_id:
+                pt = ConstraintSolver.get_anchor_pos(by_id[lk["a"][0]], lk["a"][1])
+            elif lk["kind"] == "point_edge" and lk["line_id"] in by_id:
+                pt = ConstraintSolver.get_anchor_pos(by_id[lk["line_id"]], lk["key"])
+            if pt is not None:
+                sx, sy = world_to_screen(pt[0], pt[1], self.view_key, self.ox, self.oy, self.scale)
+                self.canvas.create_oval(
+                    sx - 4.5, sy - 4.5, sx + 4.5, sy + 4.5,
+                    fill="#DCFCE7", outline="#16A34A", width=1.6,
+                )
+
+        # 2. Всплывающий кликабельный замочек при наведении на точку касания
+        if self.snap_objects.get() and self.hovered_contact is not None:
+            c = self.hovered_contact
+            sx, sy = world_to_screen(c["pt"][0], c["pt"][1], self.view_key, self.ox, self.oy, self.scale)
+            ring_col = "#16A34A" if c["linked"] else "#F59E0B"
+            self.canvas.create_oval(
+                sx - 7, sy - 7, sx + 7, sy + 7,
+                outline=ring_col, width=2.0,
+            )
+
+            bx1, by1 = sx + 10, sy - 26
+            text = "🔒 Связано" if c["linked"] else "🔓 Связать"
+            bw = 82
+            bh = 22
+            bx2, by2 = bx1 + bw, by1 + bh
+            bg = "#DCFCE7" if c["linked"] else "#FEF3C7"
+            fg = "#166534" if c["linked"] else "#92400E"
+
+            self.canvas.create_rectangle(bx1, by1, bx2, by2, fill=bg, outline=ring_col, width=1.4)
+            self.canvas.create_text(
+                (bx1 + bx2) / 2, (by1 + by2) / 2,
+                text=text, fill=fg, font=("Segoe UI", 8, "bold"),
+            )
+            self.lock_hitboxes.append((bx1, by1, bx2, by2, c))
+
+        # 3. Маркер текущей привязки к вершине или ребру
+        if self.snap_indicator is not None:
+            kind, (su, sv) = self.snap_indicator
+            sx, sy = world_to_screen(su, sv, self.view_key, self.ox, self.oy, self.scale)
+            if kind == "vertex":
+                self.canvas.create_rectangle(
+                    sx - 5, sy - 5, sx + 5, sy + 5,
+                    outline="#16A34A", width=2,
+                )
+            else:
+                self.canvas.create_polygon(
+                    sx, sy - 6, sx + 6, sy, sx, sy + 6, sx - 6, sy,
+                    fill="", outline="#0891B2", width=2,
+                )
+
     def redraw(self):
         self.canvas.delete("all")
         self.dim_hitboxes = []
+        self.lock_hitboxes = []
 
         w = max(200, self.canvas.winfo_width())
         h = max(200, self.canvas.winfo_height())
         margin = 46
-        size_px = min(w - margin * 2, h - margin * 2)
-        self.scale = size_px / WORLD_SIZE
-        self.ox = (w - size_px) / 2.0
-        self.oy = (h - size_px) / 2.0
+        base_size = min(w - margin * 2, h - margin * 2)
+        self.scale = (base_size / WORLD_SIZE) * self.zoom
+        size_px = WORLD_SIZE * self.scale
+        self.ox = (w - size_px) / 2.0 + self.pan_x
+        self.oy = (h - size_px) / 2.0 + self.pan_y
 
-        # Сетка и линейки
-        for mm in range(0, WORLD_SIZE + 1, GRID_STEP):
-            col = "#CBD5E1" if mm % 20 == 0 else "#F1F5F9"
+        # Адаптивная сетка (при сильном приближении появляются линии каждые 5 мм)
+        step_grid = 5 if self.zoom >= 1.8 else GRID_STEP
+        for mm in range(0, WORLD_SIZE + 1, step_grid):
+            if mm % 20 == 0:
+                col = "#CBD5E1"
+            elif mm % 10 == 0:
+                col = "#E2E8F0"
+            else:
+                col = "#F1F5F9"
             x, y0 = world_to_screen(mm, 0, self.view_key, self.ox, self.oy, self.scale)
             _, y1 = world_to_screen(mm, WORLD_SIZE, self.view_key, self.ox, self.oy, self.scale)
             self.canvas.create_line(x, y0, x, y1, fill=col, width=1)
-            if mm % 20 == 0:
+            if mm % (10 if self.zoom >= 1.6 else 20) == 0:
                 self.canvas.create_text(
                     x, self.oy + size_px + 14, text=str(mm),
                     fill="#94A3B8", font=("Segoe UI", 8),
@@ -2177,7 +3486,7 @@ class ProjectionEditorFrame(ttk.Frame):
             x0, y = world_to_screen(0, mm, self.view_key, self.ox, self.oy, self.scale)
             x1, _ = world_to_screen(WORLD_SIZE, mm, self.view_key, self.ox, self.oy, self.scale)
             self.canvas.create_line(x0, y, x1, y, fill=col, width=1)
-            if mm % 20 == 0:
+            if mm % (10 if self.zoom >= 1.6 else 20) == 0:
                 self.canvas.create_text(
                     self.ox - 16, y, text=str(mm),
                     fill="#94A3B8", font=("Segoe UI", 8),
@@ -2217,6 +3526,7 @@ class ProjectionEditorFrame(ttk.Frame):
                 show_dims=True,
                 clickable_dims=(self.tool.get() != "eraser"),
                 compact=False,
+                links=self._get_links(),
             )
             if self.app.is_view_manual_target(self.view_key) and self.show_reference.get():
                 render_auto_view_on_canvas(
@@ -2229,18 +3539,24 @@ class ProjectionEditorFrame(ttk.Frame):
         if self.drag_start and self.drag_current:
             self._draw_live_preview()
 
-        # Визуальный индикатор ластика
+        # Активные связи и замочек при наведении
+        self._draw_links_and_locks()
+
+        # Индикатор ластика
         if self.tool.get() == "eraser" and self.eraser_pos is not None:
             ex, ey = world_to_screen(
                 self.eraser_pos[0], self.eraser_pos[1],
                 self.view_key, self.ox, self.oy, self.scale,
             )
-            rp = ERASER_RADIUS * self.scale
+            rp = (ERASER_RADIUS / max(0.7, self.zoom ** 0.5)) * self.scale
             self.canvas.create_oval(
                 ex - rp, ey - rp, ex + rp, ey + rp,
                 outline="#EF4444", width=1.8, dash=(3, 2),
                 fill="#FCA5A5", stipple="gray25",
             )
+
+        # Поверх всего — миллиметровая линейка (если включена)
+        self._draw_ruler()
 
     def _draw_live_preview(self):
         x1, y1 = self.drag_start
@@ -2330,7 +3646,6 @@ class MainSheetFrame(ttk.Frame):
         ttk.Button(right_box, text="📦 Пример детали", command=self.app.load_demo).pack(side="left", padx=4)
         ttk.Button(right_box, text="🗑 Очистить всё", command=self.app.clear_all).pack(side="left", padx=4)
 
-        # Сетка 2x2: Вид спереди | Вид слева / Вид сверху | 3D-модель
         grid = tk.Frame(self, bg="#F1F5F9")
         grid.pack(fill="both", expand=True, padx=10, pady=10)
         grid.columnconfigure(0, weight=1, uniform="col")
@@ -2365,7 +3680,6 @@ class MainSheetFrame(ttk.Frame):
             cv.bind("<Configure>", lambda e, k=vkey: self._draw_card(k))
             self.view_canvases[vkey] = cv
 
-        # Нижний правый блок: 3D-модель
         card_3d = tk.Frame(grid, bg="#FFFFFF", highlightthickness=1, highlightbackground="#CBD5E1")
         card_3d.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
 
@@ -2469,6 +3783,7 @@ class MainSheetFrame(ttk.Frame):
                 render_user_shapes_on_canvas(
                     cv, self.app.manual_third_shapes, vkey, ox, oy, scale,
                     show_dims=True, clickable_dims=False, compact=True,
+                    links=self.app.manual_third_links,
                 )
             else:
                 cv.create_text(
@@ -2482,6 +3797,7 @@ class MainSheetFrame(ttk.Frame):
                 render_user_shapes_on_canvas(
                     cv, shapes, vkey, ox, oy, scale,
                     show_dims=True, clickable_dims=False, compact=True,
+                    links=self.app.links[vkey],
                 )
             else:
                 badge.config(text="Нажмите, чтобы чертить", fg="#64748B")
@@ -2501,8 +3817,8 @@ class ProjectionsApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Проекции и 3D-модель (Инженерная графика)")
-        self.geometry("1240x780")
-        self.minsize(980, 640)
+        self.geometry("1260x800")
+        self.minsize(980, 650)
         self.configure(bg="#F1F5F9")
 
         style = ttk.Style(self)
@@ -2513,10 +3829,12 @@ class ProjectionsApp(tk.Tk):
 
         self._id_counter = 1
         self.views = {"front": [], "top": [], "left": []}
+        self.links = {"front": [], "top": [], "left": []}
         self.source_views = []          # Какие 2 проекции заданы пользователем
         self.target_view = None         # 3-я вычисляемая проекция
         self.third_mode = "auto"        # 'auto' | 'manual_check'
         self.manual_third_shapes = []   # Ручной чертёж 3-й проекции
+        self.manual_third_links = []    # Связи ручной 3-й проекции
         self.auto_result = None
         self.mesh_3d = {"quads": [], "edges": [], "radius": 50.0}
 
@@ -2576,12 +3894,15 @@ class ProjectionsApp(tk.Tk):
                 self.target_view = new_target
                 self.third_mode = "auto"
                 self.manual_third_shapes = []
+                self.manual_third_links = []
                 self.views[self.target_view] = []
+                self.links[self.target_view] = []
             self._recompute_all()
         else:
             self.target_view = None
             self.third_mode = "auto"
             self.manual_third_shapes = []
+            self.manual_third_links = []
             self.auto_result = None
             self.mesh_3d = {"quads": [], "edges": [], "radius": 50.0}
 
@@ -2613,6 +3934,7 @@ class ProjectionsApp(tk.Tk):
         if self.third_mode == "auto":
             self.third_mode = "manual_check"
             self.manual_third_shapes = []
+            self.manual_third_links = []
         else:
             self.third_mode = "auto"
         self.main_sheet.refresh_all()
@@ -2668,10 +3990,12 @@ class ProjectionsApp(tk.Tk):
 
     def clear_all(self):
         self.views = {"front": [], "top": [], "left": []}
+        self.links = {"front": [], "top": [], "left": []}
         self.source_views = []
         self.target_view = None
         self.third_mode = "auto"
         self.manual_third_shapes = []
+        self.manual_third_links = []
         self.auto_result = None
         self.mesh_3d = {"quads": [], "edges": [], "radius": 50.0}
         self.main_sheet.refresh_all()
